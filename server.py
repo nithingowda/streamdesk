@@ -41,6 +41,8 @@ create table if not exists guide(source integer references sources(id) on delete
     tvg text, start integer, stop integer, title text, description text,
     primary key(source,tvg,start));
 create index if not exists guide_time on guide(tvg,start,stop);
+create table if not exists guide_names(source integer references sources(id) on delete cascade,
+    tvg text not null, name text not null, primary key(source,tvg,name));
 create table if not exists logos(id integer primary key, name text, url text);
 create table if not exists settings(key text primary key, value text);
 create table if not exists recordings(id integer primary key autoincrement, channel integer
@@ -135,6 +137,8 @@ def refresh(source):
             if not rows:
                 raise ValueError("No playable entries found.")
             with db() as conn:
+                if not source_is_current(conn, source):
+                    return
                 conn.executemany("""insert into channels(source,name,group_name,tvg,logo,url,catchup,days)
                     values(?,?,?,?,?,?,?,?) on conflict(source,url) do update set
                     catchup=excluded.catchup, days=excluded.days""",
@@ -144,6 +148,9 @@ def refresh(source):
             root = ElementTree.fromstring(body)
             if root.tag != "tv":
                 raise ValueError("Expected XMLTV.")
+            names = [(source["id"], channel.attrib["id"], node.text.strip())
+                     for channel in root.findall("channel") if channel.get("id")
+                     for node in channel.findall("display-name") if node.text and node.text.strip()]
             for item in root.findall("programme"):
                 try:
                     start, stop = xml_time(item.attrib["start"]), xml_time(item.attrib["stop"])
@@ -155,13 +162,40 @@ def refresh(source):
             if not rows:
                 raise ValueError("No programmes found.")
             with db() as conn:
+                if not source_is_current(conn, source):
+                    return
                 conn.execute("delete from guide where source=?", (source["id"],))
+                conn.execute("delete from guide_names where source=?", (source["id"],))
                 conn.executemany("insert or replace into guide values(?,?,?,?,?,?)", rows)
+                conn.executemany("insert or ignore into guide_names values(?,?,?)", names)
         status = f"Imported {len(rows):,} entries"
     except Exception:
         status = "Import failed. Check the URL and source format."
     with db() as conn:
-        conn.execute("update sources set status=? where id=?", (status, source["id"]))
+        conn.execute("update sources set status=? where id=? and url=?",
+                     (status, source["id"], source["url"]))
+
+
+def source_is_current(conn, source):
+    conn.execute("begin immediate")
+    return conn.execute("select 1 from sources where id=? and url=?",
+                        (source["id"], source["url"])).fetchone() is not None
+
+
+def match_epg(conn):
+    def normalize(name):
+        return " ".join(name.casefold().split())
+
+    candidates = {}
+    for row in conn.execute("select tvg,name from guide_names union select distinct tvg,tvg from guide"):
+        candidates.setdefault(normalize(row["name"]), set()).add(row["tvg"])
+    updates = []
+    for row in conn.execute("select id,name from channels where tvg=''"):
+        ids = candidates.get(normalize(row["name"]), set())
+        if len(ids) == 1:
+            updates.append((next(iter(ids)), row["id"]))
+    conn.executemany("update channels set tvg=? where id=? and tvg=''", updates)
+    return len(updates)
 
 
 def record(job, slots):
@@ -310,10 +344,11 @@ class Handler(BaseHTTPRequestHandler):
                   headers=(("X-Frame-Options", "DENY"),
                            ("Content-Security-Policy", "default-src 'none'; style-src 'self'; img-src http: https:; form-action 'self'; base-uri 'none'")))
 
-    def form(self, action, fields, button, **hidden):
+    def form(self, action, fields, button, *, form_id="", **hidden):
         inputs = "".join(f'<input type="hidden" name="{key}" value="{esc(value)}">'
                          for key, value in dict(hidden, action=action, csrf=self.csrf).items())
-        return f'<form method="post">{inputs}{fields}<button>{esc(button)}</button></form>'
+        identifier = f' id="{esc(form_id)}"' if form_id else ""
+        return f'<form method="post"{identifier}>{inputs}{fields}<button>{esc(button)}</button></form>'
 
     def admin(self):
         return self.user and self.user["admin"]
@@ -376,31 +411,52 @@ class Handler(BaseHTTPRequestHandler):
 
     def channels(self):
         search = self.params.get("q", "")
+        group = self.params.get("group", "")
         offset = max(0, int(self.params.get("offset", "0")))
+        admin = bool(self.admin())
         rows = query("""select * from channels where (enabled=1 or ?) and
-            (name like ? or group_name like ?) order by group_name,name,id limit 101 offset ?""",
-                     (bool(self.admin()), f"%{search}%", f"%{search}%", offset))
-        filters = '<form method="get">' + field("q", "Search name or group", search) + '<button>Search</button></form>'
+            (name like ? or group_name like ?) and (?='' or group_name=?)
+            order by group_name,name,id limit 101 offset ?""",
+                     (admin, f"%{search}%", f"%{search}%", group, group, offset))
+        groups = query("select distinct group_name from channels where group_name<>'' and (enabled=1 or ?) order by group_name",
+                       (admin,))
+        group_options = [("", "All groups"), *((row["group_name"], row["group_name"]) for row in groups)]
+        filters = ('<form method="get">' + field("q", "Search name or group", search)
+                   + select("group", "Group", group_options, group) + '<button>Search</button></form>')
         links = (f'<p><a href="/playlist.m3u?token={self.user["token"]}">M3U playlist</a> · '
                  f'<a href="/guide.xml?token={self.user["token"]}">XMLTV guide</a></p>'
                  f'<details><summary>Xtream Codes login</summary><p>Server <code>{esc(self.public_base())}</code><br>'
                  f'Username <code>{esc(self.user["name"])}</code><br>Password <code>{self.user["token"]}</code></p></details>')
         output = []
-        logos = self.logo_choices() if self.admin() else []
+        logos = self.logo_choices() if admin else []
         default_profile = setting("profile", "proxy")
         for row in rows[:100]:
             details = f'<a href="/live/{row["id"]}">Open stream</a>' if row["enabled"] else "Disabled"
-            if self.admin():
+            cells = ()
+            if admin:
+                cells = (f'<input type="checkbox" form="bulk-channels" name="channel_ids" value="{row["id"]}" '
+                         f'aria-label="Select {esc(row["name"])}">',)
                 details += "<details><summary>Edit</summary>" + self.channel_form(row, logos) + self.form(
                     "delete_channel", "", "Delete", id=row["id"]) + "</details>"
-            output.append((esc(row["name"]), esc(row["group_name"]), esc(row["tvg"]),
+            output.append((*cells, esc(row["name"]), esc(row["group_name"]), esc(row["tvg"]),
                            esc(row["profile"] or default_profile), details))
         nav = []
         for label, target in (("Previous", offset - 100), ("Next", offset + 100)):
             if (label == "Previous" and target >= 0) or (label == "Next" and len(rows) > 100):
-                nav.append(f'<a href="/?{esc(urlencode({"q": search, "offset": target}))}">{label}</a>')
-        add = '<details><summary>Add channel</summary>' + self.channel_form({}, logos) + '</details>' if self.admin() else ""
-        return links + filters + add + table(("Channel", "Group", "EPG ID", "Profile", "Actions"), output) + " · ".join(nav)
+                nav.append(f'<a href="/?{esc(urlencode({"q": search, "group": group, "offset": target}))}">{label}</a>')
+        controls = ""
+        headers = ("Channel", "Group", "EPG ID", "Profile", "Actions")
+        if admin:
+            headers = ("Select", *headers)
+            controls = ('<details><summary>Add channel</summary>' + self.channel_form({}, logos) + '</details>'
+                        + self.form("match_epg", "", "Match unmapped channels to EPG")
+                        + self.form("bulk_channels", select("operation", "Bulk action",
+                            [("enable", "Enable"), ("disable", "Disable"), ("proxy", "Use Proxy"),
+                             ("redirect", "Use Redirect"), ("default", "Use default profile"),
+                             ("group", "Change group")]) + field("group_name", "New group (for Change group)"),
+                            "Apply to selected channels", form_id="bulk-channels",
+                            q=search, group=group, offset=offset))
+        return links + filters + controls + table(headers, output) + " · ".join(nav)
 
     def logo_choices(self):
         return [("", "Keep the logo URL")] + [(str(x["id"]), x["name"])
@@ -419,7 +475,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def manager(self):
         rows = [(esc(row["name"]), esc(row["kind"].upper()), esc(row["status"]),
-                 self.form("refresh", "", "Refresh", id=row["id"]) +
+                 '<details><summary>Edit source</summary>' +
+                 self.form("edit_source", field("name", "Source name", row["name"], required=True)
+                           + field("url", "Source URL", row["url"], required=True), "Save and refresh", id=row["id"])
+                 + "</details>" + self.form("refresh", "", "Refresh", id=row["id"]) +
                  self.form("delete_source", "", "Delete source", id=row["id"]))
                 for row in query("select * from sources order by name")]
         return self.form("source", field("name", "Source name", required=True) + field("url", "Source URL", required=True)
@@ -502,7 +561,8 @@ class Handler(BaseHTTPRequestHandler):
             if self.route != "/" or size > 65536:
                 self.close_connection = True
                 return self.send("Invalid request", status=400)
-            data = {k: v[0] for k, v in parse_qs(self.rfile.read(size).decode(), keep_blank_values=True).items()}
+            fields = parse_qs(self.rfile.read(size).decode(), keep_blank_values=True, max_num_fields=160)
+            data = {k: v[0] for k, v in fields.items()}
             action = data.pop("action", "")
             if action == "login":
                 return self.login(data)
@@ -514,10 +574,35 @@ class Handler(BaseHTTPRequestHandler):
                 return self.redirect("/", (("Set-Cookie", "streamdesk=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict"),))
             if not self.admin():
                 return self.send("Access denied", status=403)
+            if action == "bulk_channels":
+                count = self.bulk_channels(fields.get("channel_ids", []), data)
+                params = {key: data.get(key, "") for key in ("q", "group", "offset")}
+                params["message"] = f"Updated {count} channels." if count else "Select channels to update."
+                return self.redirect("/?" + urlencode(params))
+            if action == "match_epg":
+                with db() as conn:
+                    conn.execute("begin immediate")
+                    count = match_epg(conn)
+                return self.redirect("/?" + urlencode({"message": f"Matched {count} channels to the guide."}))
             page = self.change(action, data)
             self.redirect("/?" + urlencode({"page": page}))
         except (ValueError, KeyError, OSError, sqlite3.Error):
             self.send("Could not save the request. Check the values and try again.", status=400)
+
+    def bulk_channels(self, selected, data):
+        ids = {int(value) for value in selected}
+        if not ids:
+            return 0
+        operations = {
+            "enable": ("enabled", 1), "disable": ("enabled", 0),
+            "proxy": ("profile", "proxy"), "redirect": ("profile", "redirect"),
+            "default": ("profile", ""), "group": ("group_name", data.get("group_name", "").strip()),
+        }
+        column, value = operations[data["operation"]]
+        placeholders = ",".join("?" for _ in ids)
+        with db() as conn:
+            return conn.execute(f"update channels set {column}=? where id in ({placeholders})",
+                                (value, *ids)).rowcount
 
     def login(self, data):
         name, password = data.get("name", ""), data.get("password", "")
@@ -547,6 +632,13 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError()
                 refresh_id = conn.execute("insert into sources(name,url,kind) values(?,?,?)",
                                           (a["name"], valid_url(a["url"]), a["kind"])).lastrowid
+                page = "M3U & EPG Manager"
+            elif action == "edit_source":
+                ident = int(a["id"])
+                updated = conn.execute("update sources set name=?,url=?,status=? where id=?",
+                                       (a["name"], valid_url(a["url"]), "Refresh queued", ident))
+                if updated.rowcount:
+                    refresh_id = ident
                 page = "M3U & EPG Manager"
             elif action in ("refresh", "delete_source"):
                 if action == "refresh":
@@ -642,7 +734,7 @@ class Handler(BaseHTTPRequestHandler):
             while chunk := stream.read(65536):
                 self.wfile.write(chunk)
 
-    CONFIG_TABLES = ("users", "sources", "channels", "guide", "logos", "settings")
+    CONFIG_TABLES = ("users", "sources", "channels", "guide", "logos", "settings", "guide_names")
 
     def backup(self):
         with db() as conn:
@@ -667,6 +759,7 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(backup, dict) or backup.get("version") != 1 or not isinstance(backup.get("tables"), dict):
             raise ValueError()
         tables = backup["tables"]
+        tables.setdefault("guide_names", [])
         with db() as conn:
             conn.execute("begin immediate")
             for name in self.CONFIG_TABLES:
