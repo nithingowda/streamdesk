@@ -1,0 +1,15 @@
+services:
+  streamdesk:
+    build: .
+    init: true
+    restart: unless-stopped
+    ports:
+      - "${STREAMDESK_PORT:-9192}:9192"
+    environment:
+      STREAMDESK_ADMIN_PASSWORD: ${STREAMDESK_ADMIN_PASSWORD:?Set this in .env}
+      STREAMDESK_PUBLIC_URL: ${STREAMDESK_PUBLIC_URL:-}
+      TZ: ${TZ:-Asia/Kolkata}
+    volumes:
+      - streamdesk_data:/data
+volumes:
+  streamdesk_data:
