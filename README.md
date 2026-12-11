@@ -18,8 +18,8 @@ Open `http://<raspberry-pi-ip>:9193`. Sign in as `admin` using the password in `
 
 ## Workflow
 
-1. In **M3U & EPG Manager**, add a playlist URL and an XMLTV or XMLTV.gz URL. Refresh individual sources or set a periodic refresh interval in **Settings**. For a provider with an Xtream account, use its M3U and XMLTV URLs as inputs.
-2. In **Channels**, search, edit or add channels. Match a channel to the guide with its XMLTV ID. Assign a logo URL or choose a saved logo from **Logo Manager**. Refreshing a playlist adds new URLs and keeps channel edits. Deleting a source also deletes its imported channels.
+1. In **M3U & EPG Manager**, add a playlist URL and an XMLTV or XMLTV.gz URL. Edit or refresh individual sources, or set a periodic refresh interval in **Settings**. For a provider with an Xtream account, use its M3U and XMLTV URLs as inputs.
+2. In **Channels**, search, filter by group, edit or add channels. Select channels and apply a bulk action to change their group, visibility, or stream profile. Enter an XMLTV ID manually or use **Match unmapped channels to EPG** to fill empty mappings when a channel name has one unambiguous XMLTV match. Assign a logo URL or choose a saved logo from **Logo Manager**. Refreshing a playlist adds new URLs and keeps channel edits. Deleting a source also deletes its imported channels.
 3. Select **Proxy** or **Redirect** in **Settings**. Individual channels can override the default. Proxy relays HTTP streams, rewrites standard HLS playlist links and tries the backup URL when the primary connection fails to open. Redirect sends the player directly to the primary URL and can expose upstream credentials to the player.
 4. Copy the **M3U playlist** and **XMLTV guide** links from **Channels** to your player. Each user has separate feed links and credentials for the live-only Xtream Codes endpoint. **Users** lets administrators add viewers and rotate feed tokens. Treat feed links as passwords.
 5. Use **TV Guide → Record** to schedule a programme. **DVR** shows its status and offers downloads after completion. Streamdesk runs up to two simultaneous recordings and remuxes them to MPEG-TS without transcoding.
