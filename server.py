@@ -25,8 +25,10 @@ LIMIT = 48 * 1024 * 1024
 SESSIONS = {}
 ACTIVE = {}
 LOCK = threading.Lock()
-PAGES = ("Channels", "M3U & EPG Manager", "TV Guide", "DVR", "Stats", "Users",
-         "Logo Manager", "Settings", "VOD")
+NAVIGATION = (
+    ("Live TV", ("Dashboard", "Channels", "TV Guide", "DVR")),
+    ("Manage", ("M3U & EPG Manager", "Stats", "Logo Manager", "Users", "Settings")),
+)
 SCHEMA = """
 create table if not exists users(name text primary key, password text not null,
     token text not null unique, admin integer not null);
@@ -132,8 +134,10 @@ def refresh(source):
         if body.startswith(b"\x1f\x8b"):
             with gzip.GzipFile(fileobj=io.BytesIO(body)) as stream:
                 body = bounded(stream)
-        if source["kind"] == "m3u":
+        if source["kind"] in ("m3u", "xtream"):
             rows = list(playlist(body))
+            if source["kind"] == "xtream":
+                rows = [row for row in rows if urlsplit(row[4]).path.split("/")[-4:-3] not in (["movie"], ["series"])]
             if not rows:
                 raise ValueError("No playable entries found.")
             with db() as conn:
@@ -330,17 +334,20 @@ class Handler(BaseHTTPRequestHandler):
     def page(self, title, content):
         nav = ""
         if self.user:
-            pages = PAGES if self.user["admin"] else ("Channels", "TV Guide", "DVR")
-            nav = "".join(f'<a {"aria-current=page" if page == title else ""} href="/?{urlencode({"page": page})}">{esc(page)}</a>'
-                          for page in pages)
+            for label, pages in NAVIGATION if self.admin() else NAVIGATION[:1]:
+                links = "".join(
+                    f'<a {"aria-current=page" if page == title else ""} '
+                    f'href="/?{esc(urlencode({"page": page}))}">{esc(page)}</a>' for page in pages
+                )
+                nav += f'<div class="nav-group"><p>{esc(label)}</p>{links}</div>'
             nav += self.form("logout", "", "Sign out")
         error = self.params.get("message", "")
         message = f'<p role="status" class="message">{esc(error)}</p>' if error else ""
         self.send(f"""<!doctype html><html lang="en"><meta charset="utf-8">
             <meta name="viewport" content="width=device-width,initial-scale=1">
             <title>{esc(title)} · Streamdesk</title><link rel="stylesheet" href="/style.css">
-            <body><aside><a class="brand" href="/">Streamdesk</a><nav>{nav}</nav></aside>
-            <main><h1>{esc(title)}</h1>{message}{content}</main></body></html>""", "text/html; charset=utf-8",
+            <body class="{'workspace' if self.user else 'guest'}"><aside><a class="brand" href="/">Streamdesk</a><nav>{nav}</nav></aside>
+            <main><header class="page-heading"><h1>{esc(title)}</h1></header>{message}{content}</main></body></html>""", "text/html; charset=utf-8",
                   headers=(("X-Frame-Options", "DENY"),
                            ("Content-Security-Policy", "default-src 'none'; style-src 'self'; img-src http: https:; form-action 'self'; base-uri 'none'")))
 
@@ -395,8 +402,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self.download_recording()
             if self.route != "/":
                 return self.send("Not found", status=404)
-            name = self.params.get("page", "Channels")
-            pages = {"Channels": self.channels, "TV Guide": self.guide, "DVR": self.dvr}
+            default = "Channels" if any(key in self.params for key in ("q", "group", "offset")) else "Dashboard"
+            name = self.params.get("page", default)
+            pages = {"Dashboard": self.dashboard, "Channels": self.channels, "TV Guide": self.guide, "DVR": self.dvr}
             if self.admin():
                 pages.update({"M3U & EPG Manager": self.manager, "Stats": self.stats, "Users": self.users,
                               "Logo Manager": self.logos, "Settings": self.settings,
@@ -409,27 +417,64 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, OSError, sqlite3.Error):
             self.send("Request failed", status=400)
 
+    def dashboard(self):
+        channels = query("select count(*) n from channels where enabled=1")[0]["n"]
+        scheduled = query("select count(*) n from recordings where state='scheduled'")[0]["n"]
+        cards = [("Channels", "Enabled channels", channels), ("DVR", "Scheduled recordings", scheduled)]
+        if self.admin():
+            with LOCK:
+                sessions = len(ACTIVE)
+            sources = query("select name,kind,status from sources order by name limit 8")
+            source_count = query("select count(*) n from sources")[0]["n"]
+            cards.extend((("Stats", "Active proxy connections", sessions),
+                          ("M3U & EPG Manager", "Configured sources", source_count)))
+        summary = "".join(
+            f'<a class="metric" href="/?{esc(urlencode({"page": page}))}">'
+            f'<span>{esc(label)}</span><strong>{value:,}</strong></a>' for page, label, value in cards
+        )
+        body = f'<div class="metrics">{summary}</div>'
+        if self.admin():
+            imports = table(("Source", "Format", "Last import"),
+                            ((esc(row["name"]), esc(row["kind"].upper()), esc(row["status"] or "Pending"))
+                             for row in sources)) if sources else '<p>Add an M3U or XMLTV source to get started.</p>'
+            body += '<section><div class="section-heading"><h2>Source imports</h2>'
+            body += '<a href="/?page=M3U+%26+EPG+Manager">Manage sources</a></div>' + imports + '</section>'
+        return body
+
     def channels(self):
         search = self.params.get("q", "")
         group = self.params.get("group", "")
         offset = max(0, int(self.params.get("offset", "0")))
         admin = bool(self.admin())
-        rows = query("""select * from channels where (enabled=1 or ?) and
-            (name like ? or group_name like ?) and (?='' or group_name=?)
+        visibility = self.params.get("visibility", "") if admin else "1"
+        if visibility not in ("", "0", "1"):
+            visibility = ""
+        profile = self.params.get("profile", "")
+        if profile not in ("", "proxy", "redirect"):
+            profile = ""
+        default_profile = setting("profile", "proxy")
+        rows = query("""select * from channels where (?='' or enabled=cast(? as integer)) and
+            (name like ? or group_name like ?) and (?='' or group_name=?) and
+            (?='' or coalesce(nullif(profile,''),?)=?)
             order by group_name,name,id limit 101 offset ?""",
-                     (admin, f"%{search}%", f"%{search}%", group, group, offset))
+                     (visibility, visibility, f"%{search}%", f"%{search}%", group, group,
+                      profile, default_profile, profile, offset))
         groups = query("select distinct group_name from channels where group_name<>'' and (enabled=1 or ?) order by group_name",
                        (admin,))
         group_options = [("", "All groups"), *((row["group_name"], row["group_name"]) for row in groups)]
-        filters = ('<form method="get">' + field("q", "Search name or group", search)
-                   + select("group", "Group", group_options, group) + '<button>Search</button></form>')
+        filters = ('<form method="get" class="filters"><input type="hidden" name="page" value="Channels">'
+                   + field("q", "Search name or group", search) + select("group", "Group", group_options, group)
+                   + select("profile", "Playback", [("", "All"), ("proxy", "Proxy"), ("redirect", "Redirect")], profile))
+        if admin:
+            filters += select("visibility", "Status", [("", "All"), ("1", "Enabled"), ("0", "Disabled")], visibility)
+        filters += '<button>Search</button></form>'
+        filter_params = {"page": "Channels", "q": search, "group": group, "visibility": visibility, "profile": profile}
         links = (f'<p><a href="/playlist.m3u?token={self.user["token"]}">M3U playlist</a> · '
                  f'<a href="/guide.xml?token={self.user["token"]}">XMLTV guide</a></p>'
                  f'<details><summary>Xtream Codes login</summary><p>Server <code>{esc(self.public_base())}</code><br>'
                  f'Username <code>{esc(self.user["name"])}</code><br>Password <code>{self.user["token"]}</code></p></details>')
         output = []
         logos = self.logo_choices() if admin else []
-        default_profile = setting("profile", "proxy")
         for row in rows[:100]:
             details = f'<a href="/live/{row["id"]}">Open stream</a>' if row["enabled"] else "Disabled"
             cells = ()
@@ -438,14 +483,18 @@ class Handler(BaseHTTPRequestHandler):
                          f'aria-label="Select {esc(row["name"])}">',)
                 details += "<details><summary>Edit</summary>" + self.channel_form(row, logos) + self.form(
                     "delete_channel", "", "Delete", id=row["id"]) + "</details>"
-            output.append((*cells, esc(row["name"]), esc(row["group_name"]), esc(row["tvg"]),
-                           esc(row["profile"] or default_profile), details))
+            logo = f'<img src="{esc(row["logo"])}" alt="" loading="lazy">' if row["logo"] else ""
+            identity = f'<span class="channel-name">{logo}<strong>{esc(row["name"])}</strong></span>'
+            playback = esc((row["profile"] or default_profile).title())
+            status = "Enabled" if row["enabled"] else "Disabled"
+            output.append((*cells, identity, esc(row["group_name"]), esc(row["tvg"]),
+                           f'<span class="pill">{playback}</span>', f'<span class="pill">{status}</span>', details))
         nav = []
         for label, target in (("Previous", offset - 100), ("Next", offset + 100)):
             if (label == "Previous" and target >= 0) or (label == "Next" and len(rows) > 100):
-                nav.append(f'<a href="/?{esc(urlencode({"q": search, "group": group, "offset": target}))}">{label}</a>')
+                nav.append(f'<a href="/?{esc(urlencode({**filter_params, "offset": target}))}">{label}</a>')
         controls = ""
-        headers = ("Channel", "Group", "EPG ID", "Profile", "Actions")
+        headers = ("Channel", "Group", "EPG ID", "Playback", "Status", "Actions")
         if admin:
             headers = ("Select", *headers)
             controls = ('<details><summary>Add channel</summary>' + self.channel_form({}, logos) + '</details>'
@@ -455,8 +504,10 @@ class Handler(BaseHTTPRequestHandler):
                              ("redirect", "Use Redirect"), ("default", "Use default profile"),
                              ("group", "Change group")]) + field("group_name", "New group (for Change group)"),
                             "Apply to selected channels", form_id="bulk-channels",
-                            q=search, group=group, offset=offset))
-        return links + filters + controls + table(headers, output) + " · ".join(nav)
+                            q=search, group=group, visibility=visibility, profile=profile, offset=offset))
+        return ('<div class="output-links">' + links + '</div>' + filters + controls
+                + (table(headers, output) if output else '<p class="empty">No channels match your filters.</p>')
+                + '<div class="pagination">' + " · ".join(nav) + '</div>')
 
     def logo_choices(self):
         return [("", "Keep the logo URL")] + [(str(x["id"]), x["name"])
@@ -481,9 +532,15 @@ class Handler(BaseHTTPRequestHandler):
                  + "</details>" + self.form("refresh", "", "Refresh", id=row["id"]) +
                  self.form("delete_source", "", "Delete source", id=row["id"]))
                 for row in query("select * from sources order by name")]
-        return self.form("source", field("name", "Source name", required=True) + field("url", "Source URL", required=True)
-                         + select("kind", "Format", [("m3u", "M3U"), ("xmltv", "XMLTV or XMLTV.gz")]), "Add source") + table(
-                             ("Source", "Format", "Last import", "Actions"), rows)
+        direct = self.form("source", field("name", "Source name", required=True) + field("url", "Source URL", required=True)
+                           + select("kind", "Format", [("m3u", "M3U"), ("xmltv", "XMLTV or XMLTV.gz")]), "Add source")
+        xtream = self.form("xtream_source", field("name", "Provider name", required=True)
+                           + field("url", "Server URL", required=True) + field("username", "Username", required=True)
+                           + field("password", "Password", kind="password", required=True)
+                           + select("output", "Stream format", [("ts", "MPEG-TS"), ("m3u8", "HLS")]), "Add provider")
+        return ('<div class="source-actions"><details><summary>Add M3U or XMLTV</summary>' + direct + '</details>'
+                + '<details><summary>Add Xtream Codes</summary>' + xtream + '</details></div>'
+                + table(("Source", "Format", "Last import", "Actions"), rows))
 
     def guide(self):
         now = int(time.time())
@@ -576,14 +633,15 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send("Access denied", status=403)
             if action == "bulk_channels":
                 count = self.bulk_channels(fields.get("channel_ids", []), data)
-                params = {key: data.get(key, "") for key in ("q", "group", "offset")}
+                params = {key: data.get(key, "") for key in ("q", "group", "visibility", "profile", "offset")}
+                params["page"] = "Channels"
                 params["message"] = f"Updated {count} channels." if count else "Select channels to update."
                 return self.redirect("/?" + urlencode(params))
             if action == "match_epg":
                 with db() as conn:
                     conn.execute("begin immediate")
                     count = match_epg(conn)
-                return self.redirect("/?" + urlencode({"message": f"Matched {count} channels to the guide."}))
+                return self.redirect("/?" + urlencode({"page": "Channels", "message": f"Matched {count} channels to the guide."}))
             page = self.change(action, data)
             self.redirect("/?" + urlencode({"page": page}))
         except (ValueError, KeyError, OSError, sqlite3.Error):
@@ -624,25 +682,42 @@ class Handler(BaseHTTPRequestHandler):
         return self.redirect("/", (("Set-Cookie", f"streamdesk={sid}; Path=/; HttpOnly; SameSite=Strict; Max-Age=86400"),))
 
     def change(self, action, a):
-        refresh_id = None
+        refresh_ids = []
         path = None
         with db() as conn:
             if action == "source":
                 if a["kind"] not in ("m3u", "xmltv"):
                     raise ValueError()
-                refresh_id = conn.execute("insert into sources(name,url,kind) values(?,?,?)",
-                                          (a["name"], valid_url(a["url"]), a["kind"])).lastrowid
+                refresh_ids.append(conn.execute("insert into sources(name,url,kind) values(?,?,?)",
+                                                (a["name"], valid_url(a["url"]), a["kind"])).lastrowid)
+                page = "M3U & EPG Manager"
+            elif action == "xtream_source":
+                server = valid_url(a["url"].strip())
+                parsed = urlsplit(server)
+                name = a["name"].strip()
+                if (not name or not a["username"] or not a["password"] or parsed.username is not None
+                        or parsed.query or parsed.fragment or a["output"] not in ("ts", "m3u8")):
+                    raise ValueError()
+                credentials = {"username": a["username"], "password": a["password"]}
+                playlist_params = urlencode({**credentials, "type": "m3u_plus", "output": a["output"]})
+                base = server.rstrip("/")
+                for title, url, kind in (
+                    (name, f"{base}/get.php?{playlist_params}", "xtream"),
+                    (f"{name} guide", f"{base}/xmltv.php?{urlencode(credentials)}", "xmltv"),
+                ):
+                    refresh_ids.append(conn.execute("insert into sources(name,url,kind,status) values(?,?,?,?)",
+                                                    (title, url, kind, "Refresh queued")).lastrowid)
                 page = "M3U & EPG Manager"
             elif action == "edit_source":
                 ident = int(a["id"])
                 updated = conn.execute("update sources set name=?,url=?,status=? where id=?",
                                        (a["name"], valid_url(a["url"]), "Refresh queued", ident))
                 if updated.rowcount:
-                    refresh_id = ident
+                    refresh_ids.append(ident)
                 page = "M3U & EPG Manager"
             elif action in ("refresh", "delete_source"):
                 if action == "refresh":
-                    refresh_id = int(a["id"])
+                    refresh_ids.append(int(a["id"]))
                 else:
                     conn.execute("delete from sources where id=?", (a["id"],))
                 page = "M3U & EPG Manager"
@@ -713,8 +788,8 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError()
         if path:
             path.unlink(missing_ok=True)
-        if refresh_id:
-            rows = query("select * from sources where id=?", (refresh_id,))
+        for source_id in refresh_ids:
+            rows = query("select * from sources where id=?", (source_id,))
             if rows:
                 threading.Thread(target=refresh, args=(rows[0],), daemon=True).start()
         return page
