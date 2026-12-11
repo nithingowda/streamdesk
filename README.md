@@ -12,7 +12,7 @@ printf 'STREAMDESK_ADMIN_PASSWORD=%s\n' "$(openssl rand -hex 16)" > .env
 docker compose up -d --build
 ```
 
-Open `http://<raspberry-pi-ip>:9192`. Sign in as `admin` using the password in `.env`. The password initializes the account on the first launch. The named Docker volume stores the database and recordings. Set `STREAMDESK_PORT` if 9192 is in use. Set `STREAMDESK_PUBLIC_URL` to the external origin if you use an HTTPS reverse proxy, or if you export feeds from an internal address.
+Open `http://<raspberry-pi-ip>:9193`. Sign in as `admin` using the password in `.env`. The password initializes the account on the first launch. The named Docker volume stores the database and recordings. Set `STREAMDESK_PORT` if 9193 is in use. Set `STREAMDESK_PUBLIC_URL` to the external origin if you use an HTTPS reverse proxy, or if you export feeds from an internal address.
 
 ## Workflow
 

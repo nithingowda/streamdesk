@@ -4,7 +4,7 @@ services:
     init: true
     restart: unless-stopped
     ports:
-      - "${STREAMDESK_PORT:-9192}:9192"
+      - "${STREAMDESK_PORT:-9193}:9192"
     environment:
       STREAMDESK_ADMIN_PASSWORD: ${STREAMDESK_ADMIN_PASSWORD:?Set this in .env}
       STREAMDESK_PUBLIC_URL: ${STREAMDESK_PUBLIC_URL:-}
