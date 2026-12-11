@@ -1,0 +1,29 @@
+name: streamdesk-lite
+
+services:
+  streamdesk:
+    build:
+      context: https://github.com/nithingowda/Dispatcharr.git#main
+      dockerfile: docker/Dockerfile
+    image: streamdesk-lite:local
+    restart: unless-stopped
+    ports:
+      - "${STREAMDESK_PORT:-9193}:9191"
+    environment:
+      DISPATCHARR_ENV: aio
+      DISPATCHARR_PORT: "9191"
+      DISPATCHARR_TIME_ZONE: "${TZ:-Asia/Kolkata}"
+      DISPATCHARR_LOG_LEVEL: "${DISPATCHARR_LOG_LEVEL:-WARNING}"
+      UWSGI_WORKERS: "${UWSGI_WORKERS:-1}"
+      CELERY_MIN_WORKERS: "1"
+      CELERY_MAX_WORKERS: "${CELERY_MAX_WORKERS:-1}"
+    volumes:
+      - data:/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"
+
+volumes:
+  data:
