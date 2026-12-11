@@ -2,6 +2,8 @@
 
 Self-hosted live IPTV management for Raspberry Pi and other Docker hosts, inspired by Dispatcharr. Streamdesk runs a single Python service with SQLite. Live playback sends HTTP redirects or relays streams without transcoding. FFmpeg runs only for DVR recordings.
 
+For the full Dispatcharr app with PostgreSQL and Celery and a Valkey server, see the [full Dispatcharr deployment](STREAMDESK-LITE.md#full-dispatcharr-interface-with-valkey).
+
 The [Streamdesk Lite guide](STREAMDESK-LITE.md) covers the standalone Compose deployment and how to switch from the earlier Dispatcharr-based deployment.
 
 ## Install with Docker Compose

@@ -46,3 +46,26 @@ docker compose -f compose.dispatcharr.yaml up -d --build
 ```
 
 On a fresh Dispatcharr volume, retrieve the automatically generated admin password with `docker compose -f compose.dispatcharr.yaml logs streamdesk | grep -F 'Streamdesk Lite initial login:'`.
+
+## Full Dispatcharr interface with Valkey
+
+Use `compose.dispatcharr-valkey.yaml` to run the actual Dispatcharr fork with its own interface, PostgreSQL, and Celery. Valkey serves the cache, job queue, WebSockets, and live proxy using Dispatcharr's existing Redis-compatible client settings. The deployment runs no Redis server. Valkey still uses RAM for shared stream buffers and other temporary data.
+
+From your Streamdesk checkout, run:
+
+```sh
+git pull --ff-only
+if ! grep -qs '^STREAMDESK_DB_PASSWORD=' .env; then
+  umask 077
+  if password=$(openssl rand -hex 24); then
+    printf '\nSTREAMDESK_DB_PASSWORD=%s\n' "$password" >> .env
+  fi
+fi
+
+docker compose -f compose.dispatcharr-valkey.yaml build web
+docker compose -f compose.dispatcharr-valkey.yaml up -d --no-build
+```
+
+Open `http://<raspberry-pi-ip>:9194` and follow Dispatcharr's initial setup from your local network. Set `STREAMDESK_DISPATCHARR_PORT` in `.env` to change the published port. The build uses the fork's `main` branch by default. Set `STREAMDESK_DISPATCHARR_REF` to pin a branch, tag, or commit.
+
+The full deployment uses separate PostgreSQL and application data volumes. To bring across settings from a compatible Dispatcharr deployment, export a Dispatcharr backup and restore it through the full app's Backup and Restore interface. Copy DVR files separately if they are outside your backup. Keep the same database password in `.env` after the database has initialized.

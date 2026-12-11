@@ -1,0 +1,91 @@
+name: streamdesk-dispatcharr
+
+x-dispatcharr-environment: &dispatcharr-environment
+  DISPATCHARR_ENV: modular
+  DISPATCHARR_PORT: "9191"
+  DISPATCHARR_TIME_ZONE: ${TZ:-Asia/Kolkata}
+  DISPATCHARR_LOG_LEVEL: ${DISPATCHARR_LOG_LEVEL:-INFO}
+  POSTGRES_HOST: db
+  POSTGRES_PORT: "5432"
+  POSTGRES_DB: dispatcharr
+  POSTGRES_USER: dispatch
+  POSTGRES_PASSWORD: ${STREAMDESK_DB_PASSWORD:?Set STREAMDESK_DB_PASSWORD in .env}
+  REDIS_HOST: valkey
+  REDIS_PORT: "6379"
+
+x-dispatcharr-service: &dispatcharr-service
+  image: streamdesk-dispatcharr:local
+  pull_policy: never
+  restart: unless-stopped
+  volumes:
+    - data:/data
+  extra_hosts:
+    - host.docker.internal:host-gateway
+  logging:
+    options:
+      max-size: "5m"
+      max-file: "2"
+    driver: json-file
+
+services:
+  web:
+    <<: *dispatcharr-service
+    build:
+      context: https://github.com/nithingowda/Dispatcharr.git#${STREAMDESK_DISPATCHARR_REF:-main}
+      dockerfile: docker/Dockerfile
+    ports:
+      - "${STREAMDESK_DISPATCHARR_PORT:-9194}:9191"
+    environment:
+      <<: *dispatcharr-environment
+      UWSGI_WORKERS: ${UWSGI_WORKERS:-2}
+    depends_on:
+      db:
+        condition: service_healthy
+      valkey:
+        condition: service_healthy
+
+  celery:
+    <<: *dispatcharr-service
+    entrypoint: ["/app/docker/entrypoint.celery.sh"]
+    environment:
+      <<: *dispatcharr-environment
+      DJANGO_SETTINGS_MODULE: dispatcharr.settings
+      PYTHONUNBUFFERED: "1"
+      CELERY_MIN_WORKERS: "1"
+      CELERY_MAX_WORKERS: ${CELERY_MAX_WORKERS:-2}
+    depends_on:
+      db:
+        condition: service_healthy
+      valkey:
+        condition: service_healthy
+      web:
+        condition: service_started
+
+  db:
+    image: postgres:17
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: dispatcharr
+      POSTGRES_USER: dispatch
+      POSTGRES_PASSWORD: ${STREAMDESK_DB_PASSWORD:?Set STREAMDESK_DB_PASSWORD in .env}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "dispatch", "-d", "dispatcharr"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  valkey:
+    image: valkey/valkey:7.2.17
+    restart: unless-stopped
+    command: ["valkey-server", "--timeout", "300"]
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+volumes:
+  data:
+  postgres_data:
