@@ -7,6 +7,12 @@ services:
       dockerfile: docker/Dockerfile
     image: streamdesk-lite:local
     restart: unless-stopped
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        /dispatcharrpy/bin/python /streamdesk-bootstrap.py &
+        exec /app/docker/entrypoint.sh
     ports:
       - "${STREAMDESK_PORT:-9193}:9191"
     environment:
@@ -19,6 +25,7 @@ services:
       CELERY_MAX_WORKERS: "${CELERY_MAX_WORKERS:-1}"
     volumes:
       - data:/data
+      - ./bootstrap-lite.py:/streamdesk-bootstrap.py:ro
     logging:
       driver: json-file
       options:
