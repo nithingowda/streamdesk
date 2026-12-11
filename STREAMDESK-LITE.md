@@ -1,30 +1,48 @@
 # Streamdesk Lite
 
-Streamdesk Lite runs the Dispatcharr fork in all-in-one mode with one uWSGI worker and one Celery execution slot by default. PostgreSQL, Redis, and Celery run inside the same container. This profile prioritizes lower baseline memory on a Raspberry Pi. Playlist refreshes, EPG imports, and DVR jobs still use the built-in worker.
+Streamdesk Lite runs the standalone Streamdesk server. Live playback uses one Python server process and SQLite. Proxy mode relays HTTP MPEG-TS and HLS streams and Redirect mode sends the player to the provider. Live playback needs no Redis, PostgreSQL, Celery, or FFmpeg. Scheduled DVR recordings start FFmpeg when needed.
 
 ## Install
+
+For a fresh install:
 
 ```sh
 git clone https://github.com/nithingowda/streamdesk.git
 cd streamdesk
+```
+
+For an existing checkout, run `git pull --ff-only` from the repository.
+
+Add `STREAMDESK_ADMIN_PASSWORD` to `.env` if it is missing. To generate an initial password while keeping the current entries:
+
+```sh
+if ! grep -qs '^STREAMDESK_ADMIN_PASSWORD=' .env; then
+  umask 077
+  password=$(openssl rand -hex 16) &&
+    printf '\nSTREAMDESK_ADMIN_PASSWORD=%s\n' "$password" >> .env
+fi
+
 docker compose -f compose.lite.yaml up -d --build
 ```
 
-Open `http://<raspberry-pi-ip>:9193`. Docker fetches [`nithingowda/Dispatcharr` main](https://github.com/nithingowda/Dispatcharr/tree/main) as its build context. A rebuild can pick up changes from that branch. If 9193 is in use, prefix the Compose command with `STREAMDESK_PORT=9194` or set that value in this checkout's `.env` for subsequent runs. Streamdesk Lite has its own Docker project and data volume. If you deployed the earlier Lite Compose file on this Docker host, the new file uses that same project and volume. The standalone Streamdesk and Streamdesk Lite both default to host port 9193, so set a different host port to run both. To migrate from Dispatcharr, use its Backup and Restore interface with a compatible backup. Back up DVR files separately if your Dispatcharr backup excludes them.
+Open `http://<raspberry-pi-ip>:9193` and sign in as `admin` using the password in `.env`. Streamdesk uses this password to initialize a fresh database. If 9193 is occupied, set `STREAMDESK_PORT=9194` in `.env`. For an HTTPS reverse proxy, set `STREAMDESK_PUBLIC_URL` to the external origin.
 
-## First sign-in
+## Play live TV in TiviMate
 
-On a fresh data volume, Streamdesk Lite creates the `admin` account with a random password and prints one line starting with `Streamdesk Lite initial login:`. Read it on the Docker host:
+1. In **M3U & EPG Manager**, add the provider's M3U playlist URL and, if available, its XMLTV guide. For one stream URL, add a channel under **Channels** and enter the URL there.
+2. Under **Settings**, choose **Proxy** to relay playback through the Pi, or **Redirect** to send TiviMate to the provider. Check each channel's profile if it overrides the default.
+3. In TiviMate, add the Streamdesk playlist using the M3U link under **Channels** or use the live-only Xtream Codes credentials from Streamdesk.
+
+The standalone server supports standard unencrypted HLS and HTTP MPEG-TS. If you depend on Dispatcharr's DRM passthrough or other Dispatcharr-specific features, use the Dispatcharr deployment below.
+
+## Switching from the Dispatcharr-based Lite deployment
+
+The Lite command replaces the previous Lite container using the same Compose project name. Standalone Streamdesk starts with its own SQLite volume. The old Dispatcharr volume remains available for rollback. Add your live sources again in Streamdesk. Existing standalone users can continue using `docker compose up -d --build` with their current volume.
+
+To return to the previous Dispatcharr-based Lite deployment using its existing volume:
 
 ```sh
-docker compose -f compose.lite.yaml logs streamdesk | grep -F 'Streamdesk Lite initial login:'
+docker compose -f compose.dispatcharr.yaml up -d --build
 ```
 
-Existing admin accounts keep their passwords. The initial password remains visible to anyone who can read the container logs, so change it after signing in.
-
-## Streaming and memory
-
-- Select **Redirect** in **Settings → Streaming → Stream Settings** for direct playback when the player can reach the provider. Redirect takes playback traffic off the Pi. Select **Proxy** when the Pi needs to relay the stream. Check channel overrides for streams that need a different profile.
-- Start with one Celery execution slot. Set `CELERY_MAX_WORKERS=2` in `.env` and rerun Compose if background imports or DVR regularly wait behind other jobs. Increase `UWSGI_WORKERS` if needed for concurrent web and proxy traffic.
-- Compose caps container stdout and stderr logs at two 5 MB files. Dispatcharr manages its own logs and recordings in the data volume.
-- Run `docker stats --no-stream` after startup and during a guide refresh or playback. Memory varies with the sources, clients, and recording workload.
+On a fresh Dispatcharr volume, retrieve the automatically generated admin password with `docker compose -f compose.dispatcharr.yaml logs streamdesk | grep -F 'Streamdesk Lite initial login:'`.
